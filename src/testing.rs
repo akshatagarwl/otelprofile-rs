@@ -9,6 +9,37 @@ use std::fmt::Write as _;
 /// process-wide.
 pub(crate) static SIGPROF: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Sends SIGPROF to the calling thread from code with unwind tables, so a
+/// test can find its caller in the sample. musl's x86-64 `raise` has no
+/// unwind table and no frame pointer, so no unwinder gets past it there.
+#[inline(never)]
+pub(crate) fn raise_sigprof() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        // SAFETY: getpid and gettid have no preconditions.
+        let (pid, tid) = unsafe { (libc::getpid(), libc::gettid()) };
+        let result: i64;
+        // SAFETY: tgkill with this thread's ids; the kernel clobbers rcx and
+        // r11 and returns in rax.
+        unsafe {
+            std::arch::asm!(
+                "syscall",
+                inlateout("rax") libc::SYS_tgkill => result,
+                in("rdi") pid as i64,
+                in("rsi") tid as i64,
+                in("rdx") libc::SIGPROF as i64,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        assert_eq!(result, 0);
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    // SAFETY: the caller's profiler has its SIGPROF handler installed.
+    assert_eq!(unsafe { libc::raise(libc::SIGPROF) }, 0);
+}
+
 use opentelemetry_proto::tonic::collector::profiles::v1development::ExportProfilesServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value};
 use prost::Message;

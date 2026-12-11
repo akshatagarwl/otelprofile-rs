@@ -547,8 +547,8 @@ mod tests {
     #[inline(never)]
     fn sample_in_fresh_instance(link: crate::SpanLink) {
         let _span = crate::span::enter(link);
-        // SAFETY: the profiler installed its SIGPROF handler and is still active.
-        assert_eq!(unsafe { libc::raise(libc::SIGPROF) }, 0);
+        // The profiler installed its SIGPROF handler and is still active.
+        crate::testing::raise_sigprof();
     }
 
     #[test]
@@ -575,8 +575,8 @@ mod tests {
         symbolizer.before_next_resolve(move || {
             let _span = crate::span::enter(old);
             for _ in 0..3 {
-                // SAFETY: invoked inside final symbolization before the first CPU sampler stops.
-                assert_eq!(unsafe { libc::raise(libc::SIGPROF) }, 0);
+                // Inside final symbolization, before the first CPU sampler stops.
+                crate::testing::raise_sigprof();
             }
             resolved_tx.send(()).unwrap();
         });
