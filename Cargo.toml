@@ -12,7 +12,7 @@ categories = ["development-tools::profiling"]
 exclude = ["/.github", "/docs/assets/src", "/evidence"]
 
 [workspace]
-members = ["examples/demo", "examples/soak"]
+members = ["examples/demo", "examples/soak", "examples/conformance"]
 
 [dependencies]
 # cpp_demangle: C++ frames (a linked database, a C++ library) read as

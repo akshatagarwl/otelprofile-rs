@@ -1,0 +1,15 @@
+[package]
+name = "otelprofile-conformance"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+otelprofile = { path = "../.." }
+# The comparator, configured as sigiro used it.
+pprof = { version = "0.15", default-features = false, features = ["cpp", "framehop-unwinder"] }
+libc = "0.2"
+serde_json = "1"
+
+[build-dependencies]
+cc = "1"
