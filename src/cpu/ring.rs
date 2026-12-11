@@ -22,9 +22,6 @@ pub(crate) struct RawSample {
     pub thread_name: [u8; THREAD_NAME_LEN],
     pub link: Option<SpanLink>,
     pub labels: u32,
-    /// 1 + the blocklist index of the library the thread was interrupted
-    /// in, when it was not unwound; 0 otherwise.
-    pub blocked: u8,
 }
 
 impl RawSample {
@@ -35,7 +32,6 @@ impl RawSample {
         thread_name: [0; THREAD_NAME_LEN],
         link: None,
         labels: 0,
-        blocked: 0,
     };
 
     pub(crate) fn addrs(&self) -> &[usize] {

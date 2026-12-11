@@ -1,10 +1,9 @@
 //! In-process CPU sampling at 100 Hz with our own SIGPROF handler, so each
 //! sample can carry the span and labels that were active when it was taken.
 
-#[cfg(target_os = "linux")]
-mod linux_unwind;
 mod ring;
 mod signal;
+mod unwind;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,7 +17,6 @@ pub(crate) const PERIOD_NANOS: i64 = 1_000_000_000 / HZ as i64;
 #[derive(PartialEq, Eq, Hash)]
 struct Key {
     addrs: Box<[usize]>,
-    blocked: u8,
     thread: Arc<str>,
     link: Option<SpanLink>,
     labels: u32,
@@ -63,7 +61,6 @@ impl CpuSampler {
                 .clone();
             let key = Key {
                 addrs: raw.addrs().into(),
-                blocked: raw.blocked,
                 thread,
                 link: raw.link,
                 labels: raw.labels,
@@ -90,16 +87,7 @@ impl CpuSampler {
         }
         let mut samples = Vec::with_capacity(self.counts.len());
         for (key, count) in self.counts.drain() {
-            let stack: Vec<Frame> = if key.blocked > 0 {
-                let name = format!("[{}]", signal::blocked_library(key.blocked - 1));
-                vec![Frame {
-                    function: symbolizer.intern(&name),
-                    file: symbolizer.intern(""),
-                    line: 0,
-                }]
-            } else {
-                symbolizer.stack(&key.addrs, true)
-            };
+            let stack: Vec<Frame> = symbolizer.stack(&key.addrs, true);
             let mut attributes: Vec<(Arc<str>, Arc<str>)> = labels(key.labels).to_vec();
             if !key.thread.is_empty() {
                 attributes.push((symbolizer.intern("thread.name"), key.thread.clone()));

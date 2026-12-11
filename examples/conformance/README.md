@@ -51,17 +51,23 @@ Apple M4, macOS 27.0.1, 30 s per profiler:
 
 | | otelprofile before | otelprofile after | pprof-rs 0.15 | `sample(1)` |
 |---|---:|---:|---:|---:|
-| `full_path` | 30.7% | 95.0% | 65.4% | 99.8% |
-| `qsort` leaf `full_path` | 0% | 99.9% | 0% | 100% |
+| `full_path` | 30.7% | 98.3% | 63.4% | 99.7% |
+| `qsort` leaf `full_path` | 0% | 100% | 0% | 100% |
 | C++ leaf found | 0% | 100% | 100% | 100% |
 | `thread_named` | 100% | 100% | 0% | 100% |
-| `leaf_error` | 20.4% | 3.4% | 1.2% | 1.2% |
+| `leaf_error` | 20.4% | 2.3% | 1.6% | 2.8% |
 
 The fixes in "after":
 
-1. The caller of a frameless function is kept on macOS.
+1. The handler unwinds with framehop from the interrupted registers, so
+   the caller of a frameless function is kept, and system libraries in
+   the dyld shared cache unwind by their own `__unwind_info`.
 2. macOS system-library frames get their real names.
 3. C++ names are demangled.
+
+An earlier version of fix 1 used libunwind from the interrupted registers:
+95.0% `full_path`, 3.4% `leaf_error`. libunwind does not check the memory
+it reads, and crashed in the handler on the macOS Intel CI runner.
 
 pprof-rs drops system-library frames, so its `qsort` stacks skip from the
 closure straight to the comparator. It labels threads with numbers on macOS.
@@ -87,9 +93,8 @@ them.
 ## Known bias: samples gather at system calls on macOS
 
 Both in-process profilers put more samples on the workload's
-`clock_gettime` calls than those calls cost: otelprofile 4.8% and pprof-rs
-2.3% of samples, against 0% for `sample(1)`. Both sample with `ITIMER_PROF`
-signals. pprof-rs shows less because its blocklist drops samples that land
-in libc. The extra samples land at system calls, which fits a signal held
+`clock_gettime` calls than those calls cost: otelprofile 1.5% and pprof-rs
+2.6% of samples (4.8% for otelprofile with libunwind), against 0% for
+`sample(1)`. Both sample with `ITIMER_PROF` signals. The extra samples land at system calls, which fits a signal held
 until the thread next leaves the kernel. The two calls between sorts are
 negligible CPU, so `clock` counts these samples apart from the leaves.

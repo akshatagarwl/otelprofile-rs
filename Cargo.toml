@@ -29,12 +29,13 @@ tikv-jemalloc-ctl = { version = "0.7", features = ["profiling"], optional = true
 prost = "0.14"
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 
-# The Linux CPU unwinder: framehop with each module's `.eh_frame`, found
-# through its ELF section headers.
+# The CPU unwinder: framehop with each module's unwind info, found through
+# its ELF section headers or Mach-O load commands.
+framehop = { version = "0.16", default-features = false, features = ["std", "macho"] }
+object = { version = "0.40", default-features = false, features = ["read_core", "elf", "macho", "std"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
-framehop = { version = "0.16", default-features = false, features = ["std"] }
 memmap2 = "0.9"
-object = { version = "0.40", default-features = false, features = ["read_core", "elf", "std"] }
 
 [features]
 # Link CPU samples to the active OpenTelemetry span.

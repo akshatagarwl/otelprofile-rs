@@ -20,7 +20,7 @@ The interrupted thread is unwound in the signal handler. Addresses are symbolize
 
 Do not combine CPU sampling with another `SIGPROF` or `ITIMER_PROF` owner. The profiler rejects a pre-existing custom signal handler, leaves its own handler installed after stopping, and disables its timer. Restarting CPU profiling reuses that handler. Test signal interactions in your application.
 
-**This is not a signal-safety guarantee.** The implementation warms the native unwinder and avoids unwinding known libunwind/libgcc regions. Native unwinding from an asynchronous signal still has reentrancy risks. Those regions appear as `[library]` frames. Unsupported native libraries and dynamic loading need application-specific validation.
+**This is not a signal-safety guarantee.** The handler unwinds with [framehop](https://github.com/mstange/framehop) from the interrupted registers, using each module's unwind info where the loader mapped it. It reads stack memory only from pages the kernel confirms readable, and allocates nothing. Modules are found when sampling starts: code loaded later unwinds by frame pointers only, and unloading a module (`dlclose`) while sampling is unsafe. Functions with neither unwind info nor frame pointers, such as musl's own C functions on x86-64, lose their callers. Unsupported native libraries and dynamic loading need application-specific validation.
 
 ### Known macOS timer accuracy limit
 
