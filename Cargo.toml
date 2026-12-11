@@ -15,7 +15,9 @@ exclude = ["/.github", "/docs/assets/src", "/evidence"]
 members = ["examples/demo", "examples/soak"]
 
 [dependencies]
-backtrace = "0.3.77"
+# cpp_demangle: C++ frames (a linked database, a C++ library) read as
+# `ns::Class::method`, not `_ZN2ns5Class6methodEv`.
+backtrace = { version = "0.3.77", features = ["cpp_demangle"] }
 findshlibs = "0.10"
 libc = "0.2"
 flate2 = "1"
