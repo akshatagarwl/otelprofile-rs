@@ -151,15 +151,19 @@ extern "C" fn on_sigprof(_signal: c_int, _info: *mut libc::siginfo_t, ucontext: 
         let (link, labels) = crate::context::current();
         RING.push(|sample| {
             sample.generation = generation;
-            record(sample, pc, sp, link, labels);
+            // SAFETY: the handler's own ucontext, valid for its duration.
+            unsafe { record(sample, ucontext, pc, sp, link, labels) };
         });
     }
     // SAFETY: as above.
     unsafe { *errno = saved };
 }
 
-fn record(
+/// # Safety
+/// `ucontext` must be the running `SA_SIGINFO` handler's third argument.
+unsafe fn record(
     sample: &mut RawSample,
+    ucontext: *mut c_void,
     pc: usize,
     sp: usize,
     link: Option<crate::model::SpanLink>,
@@ -184,6 +188,28 @@ fn record(
         sample.depth = 0;
         return;
     }
+    #[cfg(target_os = "macos")]
+    let mut depth = {
+        let _ = sp;
+        // SAFETY: as this function requires.
+        unsafe { interrupted_unwind::unwind(ucontext, &mut sample.addrs) }
+    };
+    #[cfg(target_os = "linux")]
+    let mut depth = {
+        let _ = ucontext;
+        through_handler(&mut sample.addrs, pc, sp)
+    };
+    if depth == 0 {
+        sample.addrs[0] = pc;
+        depth = 1;
+    }
+    sample.depth = depth as u16;
+}
+
+/// Unwinds from inside the handler, through the signal trampoline, which
+/// libgcc steps through with the kernel's saved registers.
+#[cfg(target_os = "linux")]
+fn through_handler(addrs: &mut [usize; MAX_DEPTH], pc: usize, sp: usize) -> usize {
     let mut depth = 0;
     // SAFETY: this unwinds the current thread, which is what the
     // unsynchronized variant permits; nothing else unwinds this thread
@@ -198,22 +224,186 @@ fn record(
             }
             let ip = frame.ip() as usize;
             // The first frame above the trampoline is the interrupted
-            // function, or its caller when the unwinder skips a leaf
-            // (macOS does); the pc comes first in that case.
+            // function, or its caller when the unwinder skips a leaf; the
+            // pc comes first in that case.
             if depth == 0 && ip != pc && pc != 0 {
-                sample.addrs[0] = pc;
+                addrs[0] = pc;
                 depth = 1;
             }
-            sample.addrs[depth] = ip;
+            addrs[depth] = ip;
             depth += 1;
             depth < MAX_DEPTH
         });
     }
-    if depth == 0 {
-        sample.addrs[0] = pc;
-        depth = 1;
+    depth
+}
+
+/// macOS: unwinds from the interrupted registers rather than through the
+/// signal trampoline. libunwind does not restore the interrupted link
+/// register when it steps through `_sigtramp`; it follows the frame-pointer
+/// chain, which loses the caller of any function that has no frame record
+/// of its own (a leaf, or code still in its prologue). Starting from the
+/// interrupted registers lets it read that caller from the link register,
+/// as its unwind info says.
+#[cfg(target_os = "macos")]
+mod interrupted_unwind {
+    use std::ffi::c_void;
+
+    use super::MAX_DEPTH;
+
+    /// `unw_context_t` (`_LIBUNWIND_CONTEXT_SIZE` words) begins with the
+    /// general registers in the order of the kernel's thread state:
+    /// arm64 x0–x28, fp, lr, sp, pc; x86-64 rax … r15, rip, rflags, cs, fs,
+    /// gs. The rest (arm64's pointer-signing state and vector registers)
+    /// stays zero.
+    #[cfg(target_arch = "aarch64")]
+    const CONTEXT_WORDS: usize = 67;
+    #[cfg(target_arch = "aarch64")]
+    const STATE_WORDS: usize = 33;
+    #[cfg(target_arch = "x86_64")]
+    const CONTEXT_WORDS: usize = 21;
+    #[cfg(target_arch = "x86_64")]
+    const STATE_WORDS: usize = 21;
+    /// `UNW_REG_IP`.
+    const REG_IP: i32 = -1;
+
+    #[repr(C)]
+    struct Context([u64; CONTEXT_WORDS]);
+
+    /// Larger than `unw_cursor_t` on both architectures (79 and 33 words).
+    #[repr(C, align(16))]
+    struct Cursor([u64; 128]);
+
+    unsafe extern "C" {
+        fn unw_getcontext(context: *mut Context) -> i32;
+        fn unw_init_local(cursor: *mut Cursor, context: *mut Context) -> i32;
+        fn unw_step(cursor: *mut Cursor) -> i32;
+        fn unw_get_reg(cursor: *mut Cursor, register: i32, value: *mut u64) -> i32;
     }
-    sample.depth = depth as u16;
+
+    /// The interrupted pc, then return addresses, into `addrs`; the depth.
+    ///
+    /// # Safety
+    /// `ucontext` must be the running `SA_SIGINFO` handler's third argument.
+    pub(super) unsafe fn unwind(ucontext: *mut c_void, addrs: &mut [usize; MAX_DEPTH]) -> usize {
+        if ucontext.is_null() {
+            return 0;
+        }
+        // SAFETY: the kernel passes a valid ucontext_t to the handler.
+        let mcontext = unsafe { (*ucontext.cast::<libc::ucontext_t>()).uc_mcontext };
+        if mcontext.is_null() {
+            return 0;
+        }
+        let mut context = Context([0; CONTEXT_WORDS]);
+        // SAFETY: the thread state starts with STATE_WORDS u64 registers,
+        // in the layout the constants above describe.
+        unsafe {
+            let state = (&raw const (*mcontext).__ss).cast::<u64>();
+            std::ptr::copy_nonoverlapping(state, context.0.as_mut_ptr(), STATE_WORDS);
+        }
+        // SAFETY: a context holding the interrupted thread's registers, on
+        // the thread itself, whose stack is intact below the handler.
+        let depth = unsafe { walk(&mut context, addrs) };
+        if depth == 1 {
+            // SAFETY: the interrupted registers of this thread.
+            return unsafe { frame_pointers(&context, addrs) };
+        }
+        depth
+    }
+
+    /// For a leaf with no unwind info, such as a system-call stub, where
+    /// libunwind stops at once: the leaf is taken as frameless, so its
+    /// caller is the return address it was called with, and the frame
+    /// records above it are followed within the thread's stack.
+    ///
+    /// # Safety
+    /// `context` must hold the interrupted registers of the calling thread.
+    unsafe fn frame_pointers(context: &Context, addrs: &mut [usize; MAX_DEPTH]) -> usize {
+        #[cfg(target_arch = "aarch64")]
+        let (fp, sp, ret) = (
+            context.0[29] as usize,
+            context.0[31] as usize,
+            context.0[30] as usize,
+        );
+        #[cfg(target_arch = "x86_64")]
+        let (fp, sp) = (context.0[6] as usize, context.0[7] as usize);
+        // SAFETY: the thread's own pthread, read without locking.
+        let (top, size) = unsafe {
+            let me = libc::pthread_self();
+            (
+                libc::pthread_get_stackaddr_np(me) as usize,
+                libc::pthread_get_stacksize_np(me),
+            )
+        };
+        let bottom = top.saturating_sub(size);
+        let on_stack =
+            |addr: usize, len: usize| addr >= bottom.max(sp) && addr.saturating_add(len) <= top;
+        #[cfg(target_arch = "x86_64")]
+        let ret = if on_stack(sp, 8) {
+            // SAFETY: an aligned word inside this thread's stack.
+            unsafe { *(sp as *const usize) }
+        } else {
+            0
+        };
+        let mut depth = 1;
+        if ret != 0 && ret != addrs[0] {
+            addrs[depth] = ret;
+            depth += 1;
+        }
+        let mut fp = fp;
+        while depth < MAX_DEPTH && fp % 8 == 0 && on_stack(fp, 16) {
+            // SAFETY: a frame record (saved fp, return address) inside this
+            // thread's stack.
+            let (next, ret) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
+            if ret == 0 {
+                break;
+            }
+            addrs[depth] = ret;
+            depth += 1;
+            if next <= fp {
+                break;
+            }
+            fp = next;
+        }
+        depth
+    }
+
+    /// # Safety
+    /// `context` must hold registers of the calling thread's own stack.
+    unsafe fn walk(context: &mut Context, addrs: &mut [usize; MAX_DEPTH]) -> usize {
+        let mut cursor = Cursor([0; 128]);
+        // SAFETY: as this function requires.
+        if unsafe { unw_init_local(&mut cursor, context) } != 0 {
+            return 0;
+        }
+        let mut depth = 0;
+        while depth < MAX_DEPTH {
+            let mut ip = 0u64;
+            // SAFETY: an initialized cursor and a valid out pointer.
+            if unsafe { unw_get_reg(&mut cursor, REG_IP, &mut ip) } != 0 || ip == 0 {
+                break;
+            }
+            addrs[depth] = ip as usize;
+            depth += 1;
+            // SAFETY: an initialized cursor.
+            if unsafe { unw_step(&mut cursor) } <= 0 {
+                break;
+            }
+        }
+        depth
+    }
+
+    /// Binds the libunwind symbols and builds its caches outside a handler.
+    pub(super) fn warm_up() {
+        let mut context = Context([0; CONTEXT_WORDS]);
+        let mut addrs = [0; MAX_DEPTH];
+        // SAFETY: the calling thread's own registers.
+        unsafe {
+            if unw_getcontext(&mut context) == 0 {
+                walk(&mut context, &mut addrs);
+            }
+        }
+    }
 }
 
 /// Installs the handler (once per process) and starts the timer.
@@ -296,4 +486,6 @@ fn warm_up() {
         libc::pthread_getname_np(libc::pthread_self(), name.as_mut_ptr().cast(), name.len());
         backtrace::trace_unsynchronized(|_| true);
     }
+    #[cfg(target_os = "macos")]
+    interrupted_unwind::warm_up();
 }

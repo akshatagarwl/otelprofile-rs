@@ -316,6 +316,93 @@ mod tests {
         assert!(leaf_first, "stacks must start at the interrupted frame");
         drop(sampler);
     }
+
+    /// Counts its argument down to zero without a frame record, at any
+    /// optimization level: while it runs, its caller is only in the link
+    /// register (arm64) or at the stack pointer (x86-64), not in the
+    /// frame-pointer chain. Its CFI says so, as a compiler's would.
+    macro_rules! frameless_leaf {
+        ($symbol:literal) => {
+            #[cfg(target_arch = "aarch64")]
+            std::arch::global_asm!(concat!(
+                ".globl ",
+                $symbol,
+                "\n.p2align 2\n",
+                $symbol,
+                ":\n",
+                ".cfi_startproc\n1:\nsubs x0, x0, #1\nb.ne 1b\nret\n.cfi_endproc\n"
+            ));
+            #[cfg(target_arch = "x86_64")]
+            std::arch::global_asm!(concat!(
+                ".globl ",
+                $symbol,
+                "\n.p2align 4\n",
+                $symbol,
+                ":\n",
+                ".cfi_startproc\n2:\ndec rdi\njnz 2b\nret\n.cfi_endproc\n"
+            ));
+        };
+    }
+    #[cfg(target_os = "macos")]
+    frameless_leaf!("_otelprofile_frameless_leaf_for_the_cpu_test");
+    #[cfg(target_os = "linux")]
+    frameless_leaf!("otelprofile_frameless_leaf_for_the_cpu_test");
+
+    unsafe extern "C" {
+        fn otelprofile_frameless_leaf_for_the_cpu_test(rounds: u64);
+    }
+
+    #[inline(never)]
+    fn caller_of_the_frameless_leaf(budget: Duration) {
+        let started = thread_cpu();
+        while thread_cpu() - started < budget {
+            // SAFETY: the loop above, with any nonzero count.
+            unsafe { otelprofile_frameless_leaf_for_the_cpu_test(std::hint::black_box(5_000_000)) };
+        }
+    }
+
+    /// A sample in a function without a frame record still has that
+    /// function's caller, as the unwind info says, rather than skipping to
+    /// the caller's caller. (The leaf's own name is not checked: assembly has
+    /// no debug info, so it symbolizes as a neighbor.)
+    #[test]
+    fn a_frameless_leaf_keeps_its_caller() {
+        let samples = test_support::cpu_samples_of(|| {
+            caller_of_the_frameless_leaf(Duration::from_millis(800));
+        });
+        let in_test: Vec<_> = samples
+            .iter()
+            .filter(|s| {
+                s.stack
+                    .iter()
+                    .any(|f| f.function.contains("a_frameless_leaf_keeps_its_caller"))
+            })
+            .collect();
+        let total: i64 = in_test.iter().map(|s| s.value).sum();
+        assert!(total > 0, "no samples in the test");
+        let with_caller: i64 = in_test
+            .iter()
+            .filter(|s| {
+                s.stack
+                    .iter()
+                    .any(|f| f.function.contains("caller_of_the_frameless_leaf"))
+            })
+            .map(|s| s.value)
+            .sum();
+        assert!(
+            with_caller * 100 >= total * 98,
+            "the caller is on the stack in only {with_caller} of {total} ns: {:?}",
+            in_test
+                .iter()
+                .map(|s| s
+                    .stack
+                    .iter()
+                    .take(3)
+                    .map(|f| &*f.function)
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 /// Test helpers that run the real sampler.
