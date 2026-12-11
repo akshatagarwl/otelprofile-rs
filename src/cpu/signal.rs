@@ -11,7 +11,7 @@ use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use super::ring::{MAX_DEPTH, RawSample, Ring, THREAD_NAME_LEN};
+use super::ring::{RawSample, Ring, THREAD_NAME_LEN};
 
 pub(crate) static RING: Ring = Ring::new();
 // Zero is stopped. A handler retains this identity even if stop/start happens
@@ -21,11 +21,11 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// Libraries whose code is not unwound from a signal handler, because the
-/// unwinder itself lives there (its caches are not reentrant) or because it
-/// has no unwind tables (the vDSO). A sample that lands in one keeps its
-/// CPU time under a single `[library]` frame.
+/// unwinder itself lives there and its caches are not reentrant. A sample
+/// that lands in one keeps its CPU time under a single `[library]` frame.
+/// framehop, used on Linux, keeps no global state.
 #[cfg(target_os = "linux")]
-const BLOCKLIST: &[&str] = &["libgcc", "vdso"];
+const BLOCKLIST: &[&str] = &[];
 #[cfg(target_os = "macos")]
 const BLOCKLIST: &[&str] = &["libunwind"];
 
@@ -85,47 +85,40 @@ fn blocked(pc: usize) -> Option<u8> {
         .map(|s| s.library)
 }
 
-/// The interrupted instruction and stack pointer.
+/// The interrupted instruction.
 ///
 /// # Safety
 /// `ucontext` must be the third argument of an `SA_SIGINFO` handler.
-unsafe fn interrupted(ucontext: *mut c_void) -> (usize, usize) {
+unsafe fn interrupted(ucontext: *mut c_void) -> usize {
     if ucontext.is_null() {
-        return (0, 0);
+        return 0;
     }
     // SAFETY: the kernel passes a valid ucontext_t to SA_SIGINFO handlers.
-    unsafe { registers(&*ucontext.cast::<libc::ucontext_t>()) }
+    unsafe { pc(&*ucontext.cast::<libc::ucontext_t>()) }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-unsafe fn registers(ucontext: &libc::ucontext_t) -> (usize, usize) {
-    let regs = &ucontext.uc_mcontext.gregs;
-    (
-        regs[libc::REG_RIP as usize] as usize,
-        regs[libc::REG_RSP as usize] as usize,
-    )
+unsafe fn pc(ucontext: &libc::ucontext_t) -> usize {
+    ucontext.uc_mcontext.gregs[libc::REG_RIP as usize] as usize
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-unsafe fn registers(ucontext: &libc::ucontext_t) -> (usize, usize) {
-    (
-        ucontext.uc_mcontext.pc as usize,
-        ucontext.uc_mcontext.sp as usize,
-    )
+unsafe fn pc(ucontext: &libc::ucontext_t) -> usize {
+    ucontext.uc_mcontext.pc as usize
 }
 
 #[cfg(target_os = "macos")]
-unsafe fn registers(ucontext: &libc::ucontext_t) -> (usize, usize) {
+unsafe fn pc(ucontext: &libc::ucontext_t) -> usize {
     if ucontext.uc_mcontext.is_null() {
-        return (0, 0);
+        return 0;
     }
     // SAFETY: non-null mcontext of a signal's ucontext.
     let state = unsafe { &(*ucontext.uc_mcontext).__ss };
     #[cfg(target_arch = "x86_64")]
-    let registers = (state.__rip as usize, state.__rsp as usize);
+    let pc = state.__rip as usize;
     #[cfg(target_arch = "aarch64")]
-    let registers = (state.__pc as usize, state.__sp as usize);
-    registers
+    let pc = state.__pc as usize;
+    pc
 }
 
 #[cfg(target_os = "linux")]
@@ -147,12 +140,12 @@ extern "C" fn on_sigprof(_signal: c_int, _info: *mut libc::siginfo_t, ucontext: 
     let generation = ACTIVE_GENERATION.load(Ordering::Acquire);
     if generation != 0 {
         // SAFETY: called from the SA_SIGINFO handler with its ucontext.
-        let (pc, sp) = unsafe { interrupted(ucontext) };
+        let pc = unsafe { interrupted(ucontext) };
         let (link, labels) = crate::context::current();
         RING.push(|sample| {
             sample.generation = generation;
             // SAFETY: the handler's own ucontext, valid for its duration.
-            unsafe { record(sample, ucontext, pc, sp, link, labels) };
+            unsafe { record(sample, ucontext, pc, link, labels) };
         });
     }
     // SAFETY: as above.
@@ -165,7 +158,6 @@ unsafe fn record(
     sample: &mut RawSample,
     ucontext: *mut c_void,
     pc: usize,
-    sp: usize,
     link: Option<crate::model::SpanLink>,
     labels: u32,
 ) {
@@ -189,53 +181,16 @@ unsafe fn record(
         return;
     }
     #[cfg(target_os = "macos")]
-    let mut depth = {
-        let _ = sp;
-        // SAFETY: as this function requires.
-        unsafe { interrupted_unwind::unwind(ucontext, &mut sample.addrs) }
-    };
+    // SAFETY: as this function requires.
+    let mut depth = unsafe { interrupted_unwind::unwind(ucontext, &mut sample.addrs) };
     #[cfg(target_os = "linux")]
-    let mut depth = {
-        let _ = ucontext;
-        through_handler(&mut sample.addrs, pc, sp)
-    };
+    // SAFETY: as this function requires.
+    let mut depth = unsafe { super::linux_unwind::unwind(ucontext, &mut sample.addrs) };
     if depth == 0 {
         sample.addrs[0] = pc;
         depth = 1;
     }
     sample.depth = depth as u16;
-}
-
-/// Unwinds from inside the handler, through the signal trampoline, which
-/// libgcc steps through with the kernel's saved registers.
-#[cfg(target_os = "linux")]
-fn through_handler(addrs: &mut [usize; MAX_DEPTH], pc: usize, sp: usize) -> usize {
-    let mut depth = 0;
-    // SAFETY: this unwinds the current thread, which is what the
-    // unsynchronized variant permits; nothing else unwinds this thread
-    // concurrently because SIGPROF is blocked while its handler runs.
-    unsafe {
-        backtrace::trace_unsynchronized(|frame| {
-            // The handler and the signal trampoline run on the stack below
-            // the interrupted stack pointer; the interrupted frames are at
-            // or above it.
-            if (frame.sp() as usize) <= sp {
-                return true;
-            }
-            let ip = frame.ip() as usize;
-            // The first frame above the trampoline is the interrupted
-            // function, or its caller when the unwinder skips a leaf; the
-            // pc comes first in that case.
-            if depth == 0 && ip != pc && pc != 0 {
-                addrs[0] = pc;
-                depth = 1;
-            }
-            addrs[depth] = ip;
-            depth += 1;
-            depth < MAX_DEPTH
-        });
-    }
-    depth
 }
 
 /// macOS: unwinds from the interrupted registers rather than through the
@@ -249,7 +204,7 @@ fn through_handler(addrs: &mut [usize; MAX_DEPTH], pc: usize, sp: usize) -> usiz
 mod interrupted_unwind {
     use std::ffi::c_void;
 
-    use super::MAX_DEPTH;
+    use super::super::ring::MAX_DEPTH;
 
     /// `unw_context_t` (`_LIBUNWIND_CONTEXT_SIZE` words) begins with the
     /// general registers in the order of the kernel's thread state:
@@ -485,8 +440,9 @@ fn warm_up() {
     // SAFETY: buffer of the stated length.
     unsafe {
         libc::pthread_getname_np(libc::pthread_self(), name.as_mut_ptr().cast(), name.len());
-        backtrace::trace_unsynchronized(|_| true);
     }
     #[cfg(target_os = "macos")]
     interrupted_unwind::warm_up();
+    #[cfg(target_os = "linux")]
+    super::linux_unwind::prepare();
 }
