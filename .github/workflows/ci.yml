@@ -38,6 +38,24 @@ jobs:
         if: always()
         run: cargo test cpu_burned_on_a_thread_is_attributed_to_its_function_and_time -- --nocapture
 
+  # Static musl binaries: musl's own functions carry no unwind tables, and
+  # its signal restorer none either.
+  # In an Alpine container: Ubuntu's musl-gcc cannot build jemalloc.
+  musl:
+    name: test (musl ${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux/amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: scripts/linux-tests.sh rust:alpine ${{ matrix.platform }}
+
   lint:
     runs-on: ubuntu-latest
     steps:
