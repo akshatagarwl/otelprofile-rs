@@ -463,8 +463,9 @@ pub(crate) fn stop() {
 
 fn set_timer(micros: i64) -> Result<(), String> {
     let interval = libc::timeval {
-        tv_sec: (micros / 1_000_000) as libc::time_t,
-        tv_usec: (micros % 1_000_000) as libc::suseconds_t,
+        // `as _`: musl deprecates naming time_t and suseconds_t.
+        tv_sec: (micros / 1_000_000) as _,
+        tv_usec: (micros % 1_000_000) as _,
     };
     let timer = libc::itimerval {
         it_interval: interval,
