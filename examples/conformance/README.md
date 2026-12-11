@@ -13,6 +13,14 @@ otelprofile sends to a scratch sigiro, read back with SQL. The build uses
 release settings with thin LTO, one codegen unit and line tables. Needs `jq`
 and `duckdb`.
 
+On Linux, run it in a container from any host with Docker: the workload
+builds and runs in the image and sends to the host's sigiro.
+
+```sh
+CONF_IMAGE=rust:alpine examples/conformance/run.sh <sigiro-binary>   # musl
+CONF_IMAGE=rust:latest examples/conformance/run.sh <sigiro-binary>   # glibc
+```
+
 ## The workload
 
 Three named threads, each burning CPU in known places (see `src/main.rs`):
@@ -57,6 +65,24 @@ The fixes in "after":
 
 pprof-rs drops system-library frames, so its `qsort` stacks skip from the
 closure straight to the comparator. It labels threads with numbers on macOS.
+
+Linux arm64 in OrbStack on the same Mac, 30 s per profiler:
+
+| | otelprofile before, musl | otelprofile after, musl | otelprofile after, glibc | pprof-rs 0.15, musl | pprof-rs 0.15, glibc |
+|---|---:|---:|---:|---:|---:|
+| `full_path` | 100%¹ | 99.4% | 99.6% | 67.5% | 67.4% |
+| `qsort` leaf share, profile / truth | 0 / 33.9% | 33.1 / 34.0% | 31.4 / 34.4% | 0 / 34.5% | 0 / 33.4% |
+| `leaf_error` | 33.9% | 2.8% | 2.9% | 19.3% | 17.4% |
+| `thread_named` | 100% | 100% | 100% | 0% | 100% |
+
+¹ Of the samples it kept: every sample on the `qsort` thread was lost,
+because the unwinder stopped at musl's signal restorer.
+
+"After" unwinds from the interrupted registers with framehop instead of
+through the signal frame. On x86-64 musl, a sample inside one of musl's own
+C functions (`raise`, `qsort`) still loses its callers: musl is built with
+neither unwind tables nor frame pointers there, so no unwinder can find
+them.
 
 ## Known bias: samples gather at system calls on macOS
 
